@@ -4,7 +4,6 @@ import com.google.common.base.Predicates;
 import com.google.inject.Provides;
 import com.poisonednpcs.combat.Hit;
 import com.poisonednpcs.combat.Weapon;
-import com.poisonednpcs.health.HitsplatType;
 import com.poisonednpcs.health.PoisonWatchTimer;
 import com.poisonednpcs.npcs.NPCTrackingService;
 import com.poisonednpcs.npcs.NPCUtils;
@@ -15,8 +14,11 @@ import com.poisonednpcs.util.ArrayUtils;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.*;
 import net.runelite.api.coords.LocalPoint;
+import net.runelite.api.events.ChatMessage;
+import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.GameTick;
 import net.runelite.api.events.HitsplatApplied;
+import net.runelite.api.events.NpcDespawned;
 import net.runelite.api.kit.KitType;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
@@ -54,6 +56,10 @@ public class PoisonedNPCsPlugin extends Plugin {
 	 */
 	private static final int MAX_RENDER_DISTANCE = 1700;
 
+	private final RecoilTracker recoil = new RecoilTracker();
+	private int lastHitpointsXp = -1;
+	private int previousRing = -1;
+
 	@Inject
 	private Client client;
 
@@ -83,6 +89,7 @@ public class PoisonedNPCsPlugin extends Plugin {
 
 	@Override
 	protected void shutDown() {
+		clearPendingHits();
 		overlayManager.remove(poisonedNPCsOverlay);
 		infoBoxManager.removeIf(t -> t instanceof PoisonWatchTimer);
 	}
@@ -90,38 +97,46 @@ public class PoisonedNPCsPlugin extends Plugin {
 	@Subscribe
 	public void onHitsplatApplied(HitsplatApplied hitsplatApplied) {
 		Actor actor = hitsplatApplied.getActor();
+		Player player = client.getLocalPlayer();
+		if (player == null) {
+			return;
+		}
+		Hitsplat splat = hitsplatApplied.getHitsplat();
+		int type = splat.getHitsplatType();
+		if (actor == player && (type == HitsplatID.DAMAGE_ME || type == HitsplatID.DAMAGE_MAX_ME)) {
+			ItemContainer equipment = client.getItemContainer(InventoryID.EQUIPMENT);
+			if (equipment != null) {
+				Item ring = equipment.getItem(EquipmentInventorySlot.RING.getSlotIdx());
+				Item boots = equipment.getItem(EquipmentInventorySlot.BOOTS.getSlotIdx());
+				recoil.tookDamage(client.getTickCount(), splat.getAmount(),
+					ring != null && (RecoilTracker.isRecoilRing(ring.getId())
+						|| RecoilTracker.usedLastCharge(previousRing, ring.getId())),
+					boots != null && boots.getId() == ItemID.ECHO_BOOTS);
+			}
+			return;
+		}
 		if (!(actor instanceof NPC)) {
-			log.trace(String.format("seeing hitsplat on a non-npc: %s", actor.getName()));
 			return;
 		}
-
 		NPC npc = (NPC) actor;
-		npcTrackingService.enterCombat(npc);
-
-		Opponent opponent = npcTrackingService.getOpponent(NPCUtils.getIdentifier(npc));
-		if (opponent == null) {
-			log.error(String.format("no registered combat with opponent: %s", npc.getName()));
-			return;
+		if (type == HitsplatID.POISON) {
+			recoil.add(npc, new Hit(Optional.empty(), splat), false, false);
+		} else if (type == HitsplatID.DAMAGE_ME || type == HitsplatID.DAMAGE_MAX_ME) {
+			boolean canRecoil = type == HitsplatID.DAMAGE_ME && npc.getInteracting() == player;
+			boolean inBootRange = canRecoil && npc.getWorldArea().distanceTo(player.getWorldArea()) <= 1;
+			recoil.add(npc, new Hit(Optional.of(getWieldedWeapon()), splat), canRecoil, inBootRange);
 		}
+	}
 
-		Hitsplat hitsplat = hitsplatApplied.getHitsplat();
-
-		// we pull this value prior to recording the hit in case of concurrency concerns with the box renderer
-		// TODO: wonder if we could accomplish the same thing by making this synchronized
-		// TODO: should we actually be checking if the opponent was already in combat prior to this hit?
+	private void recordHit(NPC npc, Hit hit) {
+		npcTrackingService.enterCombat(npc);
+		Opponent opponent = npcTrackingService.getOpponent(NPCUtils.getIdentifier(npc));
 		boolean isActiveTimer = opponent.getHealthStatus().isActive();
 
-		HitsplatType hitsplatType = HitsplatType.of(hitsplat.getHitsplatType());
-		switch (hitsplatType) { // TODO: replace with mapping(?)
-			case OPPONENT_DAMAGED_BY_ME:
-				opponent.getHealthStatus().getHitTracker().trackHit(new Hit(Optional.of(getWieldedWeapon()), hitsplat));
-				break;
-			case OPPONENT_DAMAGED_BY_POISON:
-				opponent.getHealthStatus().getPoisonTracker().registerPoisonSplat(new Hit(Optional.empty(), hitsplat));
-				break;
-			default:
-				// Otherwise we don't care about this hitsplat
-				return;
+		if (hit.getHitsplat().getHitsplatType() == HitsplatID.POISON) {
+			opponent.getHealthStatus().getPoisonTracker().registerPoisonSplat(hit);
+		} else {
+			opponent.getHealthStatus().getHitTracker().trackHit(hit);
 		}
 
 		// if a timer wasn't active before but should be now, set one up now that we're interested
@@ -138,9 +153,25 @@ public class PoisonedNPCsPlugin extends Plugin {
 
 	@Subscribe
 	public void onGameTick(GameTick gameTick) {
+		Player player = client.getLocalPlayer();
+		if (player == null) {
+			clearPendingHits();
+			return;
+		}
+		int tick = client.getTickCount();
+		int xp = client.getSkillExperience(Skill.HITPOINTS);
+		if (lastHitpointsXp >= 0 && xp > lastHitpointsXp && player.getInteracting() instanceof NPC) {
+			recoil.gainedHitpointsXp(tick, (NPC) player.getInteracting());
+		}
+		lastHitpointsXp = xp;
+		ItemContainer equipment = client.getItemContainer(InventoryID.EQUIPMENT);
+		Item ring = equipment == null ? null : equipment.getItem(EquipmentInventorySlot.RING.getSlotIdx());
+		previousRing = ring == null ? -1 : ring.getId();
+		recoil.finishTick(tick, player.getInteracting(), this::recordHit);
+
 		// On every game tick, we cull from our combat tracker any NPC's which have become irrelevant.
 
-		final LocalPoint playerLocation = client.getLocalPlayer().getLocalLocation();
+		final LocalPoint playerLocation = player.getLocalLocation();
 
 		OpponentCuller culler = OpponentCuller.newBuilder()
 			.add(opponent -> opponent.getNPC().isDead())
@@ -156,6 +187,32 @@ public class PoisonedNPCsPlugin extends Plugin {
 		// cull from both the overlay (through the tracking service) and from the info boxes
 		npcTrackingService.cullIf(culler);
 		infoBoxManager.removeIf(PoisonWatchTimer.cullOpponents(culler));
+	}
+
+	@Subscribe
+	public void onGameStateChanged(GameStateChanged event) {
+		if (event.getGameState() != GameState.LOGGED_IN) {
+			clearPendingHits();
+		}
+	}
+
+	@Subscribe
+	public void onChatMessage(ChatMessage event) {
+		if ((event.getType() == ChatMessageType.GAMEMESSAGE || event.getType() == ChatMessageType.SPAM)
+				&& event.getMessage().contains("Your Ring of Recoil has shattered.")) {
+			recoil.ringShattered(client.getTickCount());
+		}
+	}
+
+	@Subscribe
+	public void onNpcDespawned(NpcDespawned event) {
+		recoil.forget(event.getNpc());
+	}
+
+	private void clearPendingHits() {
+		lastHitpointsXp = -1;
+		previousRing = -1;
+		recoil.clear();
 	}
 
 	@Provides
