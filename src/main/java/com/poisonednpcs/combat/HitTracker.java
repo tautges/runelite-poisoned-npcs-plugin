@@ -2,14 +2,15 @@ package com.poisonednpcs.combat;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.util.ArrayDeque;
-import java.util.Deque;
+import java.util.Comparator;
+import java.util.PriorityQueue;
 import java.util.Optional;
 import java.util.function.Supplier;
 
 public class HitTracker {
 
-    private final Deque<Hit> hits = new ArrayDeque<>();
+    // Resolving an ambiguous recoil splat may deliver an earlier weapon hit after a later one.
+    private final PriorityQueue<Hit> hits = new PriorityQueue<>(Comparator.comparing(Hit::getOccurredAt));
     private final Supplier<Boolean> isActive;
 
     private Hit pastHit = null;
